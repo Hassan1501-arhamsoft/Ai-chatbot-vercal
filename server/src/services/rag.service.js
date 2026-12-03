@@ -1,77 +1,76 @@
-// rag.service.js
-import { pipeline, AutoTokenizer, AutoModelForSequenceClassification } from "@xenova/transformers";
+// services/rag.service.js
 import Knowledge from "../models/knowledge.model.js";
 import { reciprocalRankFusion } from "../utils/rrf.js";
 
-// Embedding & Re-ranking Model Configurations
-const EMBEDDING_MODEL = "Xenova/all-MiniLM-L6-v2";
-const RERANKER_MODEL = "Xenova/ms-marco-MiniLM-L-6-v2";
-const EXPECTED_EMBEDDING_DIMENSIONS = 384;
+// OpenRouter Endpoints & Models
+const OPENROUTER_EMBEDDINGS_URL = "https://openrouter.ai/api/v1/embeddings";
+const OPENROUTER_CHAT_URL = "https://openrouter.ai/api/v1/chat/completions";
+
+const OPENROUTER_EMBEDDING_MODEL =
+  process.env.OPENROUTER_EMBEDDING_MODEL || "nvidia/nemotron-3.5-embed-8b:free";
+const OPENROUTER_EMBEDDING_DIMENSIONS = 4096;
+const EMBEDDING_TIMEOUT_MS = 8000;
+
+const OPENROUTER_RERANKER_MODEL =
+  process.env.OPENROUTER_RERANKER_MODEL || "nvidia/nemotron-3.5-rerank-8b:free";
+const RERANK_TIMEOUT_MS = 6000;
+const MAX_RERANK_PASSAGE_CHARS = 1200;
 
 // Retrieval Configurations
-const VECTOR_INDEX_NAME = "vector_index";
+const VECTOR_INDEX_NAME = process.env.OPENROUTER_VECTOR_INDEX || "vector_index";
+const VECTOR_PATH = process.env.OPENROUTER_VECTOR_PATH || "embedding";
 const TEXT_INDEX_NAME = "text_index";
-const NUM_CANDIDATES = 20; 
-const VECTOR_LIMIT = 10; // NEW: Separated limit for the Vector Search stage
+
+const NUM_CANDIDATES = 20;
+const VECTOR_LIMIT = 10;
 const FINAL_RESULT_LIMIT = 3;
 
 const ALLOWED_CATEGORIES = new Set(["portfolio_data", "stranger_things"]);
 
-let embedderPromise = null;
-let rerankerTokenizerPromise = null;
-let rerankerModelPromise = null;
-
-const getEmbedder = async () => {
-  if (!embedderPromise) {
-    embedderPromise = pipeline("feature-extraction", EMBEDDING_MODEL).catch((error) => {
-      embedderPromise = null;
-      throw error;
-    });
-  }
-  return embedderPromise;
-};
-
-const getReranker = async () => {
-  if (!rerankerTokenizerPromise || !rerankerModelPromise) {
-    rerankerTokenizerPromise = AutoTokenizer.from_pretrained(RERANKER_MODEL);
-    rerankerModelPromise = AutoModelForSequenceClassification.from_pretrained(RERANKER_MODEL, { dtype: "q8" });
-
-    try {
-      const [tokenizer, model] = await Promise.all([
-        rerankerTokenizerPromise,
-        rerankerModelPromise,
-      ]);
-      return { tokenizer, model };
-    } catch (error) {
-      rerankerTokenizerPromise = null;
-      rerankerModelPromise = null;
-      throw error;
-    }
+const getOpenRouterHeaders = () => {
+  const apiKey = process.env.OPENROUTER_API_KEY;
+  if (!apiKey) {
+    throw new Error("OPENROUTER_API_KEY is not configured.");
   }
 
   return {
-    tokenizer: await rerankerTokenizerPromise,
-    model: await rerankerModelPromise,
+    Authorization: `Bearer ${apiKey}`,
+    "Content-Type": "application/json",
+    ...(process.env.CLIENT_URL ? { "HTTP-Referer": process.env.CLIENT_URL } : {}),
+    ...(process.env.APP_NAME ? { "X-Title": process.env.APP_NAME } : {}),
   };
 };
 
-export const generateEmbedding = async (text) => {
+/**
+ * OpenRouter embedding via nvidia/nemotron-3.5-embed-8b:free (4096-dim)
+ */
+export const generateOpenRouterEmbedding = async (text) => {
   if (typeof text !== "string" || !text.trim()) {
     throw new Error("Embedding input must be a non-empty string.");
   }
 
-  const embedder = await getEmbedder();
-  const output = await embedder(text, {
-    pooling: "mean",
-    normalize: true,
+  const response = await fetch(OPENROUTER_EMBEDDINGS_URL, {
+    method: "POST",
+    headers: getOpenRouterHeaders(),
+    body: JSON.stringify({
+      model: OPENROUTER_EMBEDDING_MODEL,
+      input: text,
+    }),
+    signal: AbortSignal.timeout(EMBEDDING_TIMEOUT_MS),
   });
 
-  const embedding = Array.from(output.data);
+  if (!response.ok) {
+    const errorBody = await response.text().catch(() => "");
+    throw new Error(`OpenRouter embedding failed (${response.status}): ${errorBody}`);
+  }
 
-  if (embedding.length !== EXPECTED_EMBEDDING_DIMENSIONS) {
+  const payload = await response.json();
+  const embedding = payload?.data?.[0]?.embedding;
+
+  if (!Array.isArray(embedding) || embedding.length !== OPENROUTER_EMBEDDING_DIMENSIONS) {
     throw new Error(
-      `Expected ${EXPECTED_EMBEDDING_DIMENSIONS} embedding dimensions, ` +
-      `but received ${embedding.length}.`
+      `Expected ${OPENROUTER_EMBEDDING_DIMENSIONS} OpenRouter embedding dimensions, ` +
+      `but received ${Array.isArray(embedding) ? embedding.length : "invalid payload"}.`
     );
   }
 
@@ -79,7 +78,99 @@ export const generateEmbedding = async (text) => {
 };
 
 /**
-  Advanced Retrieval Pipeline: Hybrid Search + RRF + Cross-Encoder Re-ranking
+ * Backwards-compatible embedding helpers for ingestion scripts
+ */
+export const generateEmbeddingWithMeta = async (text) => {
+  return {
+    embedding: await generateOpenRouterEmbedding(text),
+    provider: "openrouter",
+  };
+};
+
+export const generateEmbedding = async (text) => {
+  return generateOpenRouterEmbedding(text);
+};
+
+/**
+ * Listwise Re-ranking via OpenRouter Chat Completions (1 API call for all candidates)
+ */
+const rerankWithOpenRouter = async (queryText, candidates) => {
+  const formattedPassages = candidates
+    .map((doc, idx) => {
+      const trimmed = String(doc.content || "").slice(0, MAX_RERANK_PASSAGE_CHARS);
+      return `[${idx}] ${trimmed}`;
+    })
+    .join("\n\n");
+
+  const systemPrompt =
+    "You are a search relevance scorer. Score each candidate passage from 0 to 10 based on how directly it answers the user query. " +
+    'Return ONLY valid JSON in this exact format: {"scores":[{"index":0,"score":8.5}]}. No markdown, no explanation.';
+
+  const userPrompt = `Query: ${queryText}\n\nPassages:\n${formattedPassages}`;
+
+  const response = await fetch(OPENROUTER_CHAT_URL, {
+    method: "POST",
+    headers: getOpenRouterHeaders(),
+    body: JSON.stringify({
+      model: OPENROUTER_RERANKER_MODEL,
+      temperature: 0,
+      messages: [
+        { role: "system", content: systemPrompt },
+        { role: "user", content: userPrompt },
+      ],
+    }),
+    signal: AbortSignal.timeout(RERANK_TIMEOUT_MS),
+  });
+
+  if (!response.ok) {
+    const errorBody = await response.text().catch(() => "");
+    throw new Error(`OpenRouter rerank failed (${response.status}): ${errorBody}`);
+  }
+
+  const payload = await response.json();
+  const rawContent = payload?.choices?.[0]?.message?.content;
+
+  if (typeof rawContent !== "string" || !rawContent.trim()) {
+    throw new Error("OpenRouter reranker returned an empty response.");
+  }
+
+  // Strip accidental markdown code fences if the model wraps JSON
+  const cleanedJson = rawContent
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/\s*```$/i, "")
+    .trim();
+
+  const parsed = JSON.parse(cleanedJson);
+  const scoreEntries = Array.isArray(parsed) ? parsed : parsed?.scores;
+
+  if (!Array.isArray(scoreEntries)) {
+    throw new Error("OpenRouter reranker returned invalid JSON schema.");
+  }
+
+  const scoreMap = new Map();
+  for (const entry of scoreEntries) {
+    const idx = Number(entry?.index);
+    const score = Number(entry?.score);
+    if (Number.isInteger(idx) && idx >= 0 && idx < candidates.length && Number.isFinite(score)) {
+      scoreMap.set(idx, score);
+    }
+  }
+
+  if (scoreMap.size === 0) {
+    throw new Error("OpenRouter reranker returned zero valid scores.");
+  }
+
+  const scoredCandidates = candidates.map((doc, idx) => ({
+    ...doc,
+    relevanceScore: scoreMap.has(idx) ? scoreMap.get(idx) : -1,
+  }));
+
+  scoredCandidates.sort((a, b) => b.relevanceScore - a.relevanceScore);
+  return scoredCandidates;
+};
+
+/**
+ * Advanced Retrieval Pipeline: Hybrid Search + RRF + OpenRouter Re-ranking
  */
 export const retrieveRelevantContext = async (
   queryText,
@@ -94,25 +185,26 @@ export const retrieveRelevantContext = async (
     throw new Error("Invalid knowledge category.");
   }
 
-  const queryVector = await generateEmbedding(queryText);
+  const queryVector = await generateOpenRouterEmbedding(queryText);
 
   const vectorSecurityFilter = {
-    "metadata.category": { $eq: categoryFilter }
+    "metadata.category": { $eq: categoryFilter },
   };
-  
+
   if (userRole !== "admin") {
-    vectorSecurityFilter["metadata.visibility"] = { $eq: "public" }; // Strict restriction
+    vectorSecurityFilter["metadata.visibility"] = { $eq: "public" };
   }
+
   // 1. Run Vector Search and Text Search in parallel
   const [vectorResults, textResults] = await Promise.all([
     Knowledge.aggregate([
       {
         $vectorSearch: {
           index: VECTOR_INDEX_NAME,
-          path: "embedding",
+          path: VECTOR_PATH,
           queryVector,
           numCandidates: NUM_CANDIDATES,
-          filter: vectorSecurityFilter, 
+          filter: vectorSecurityFilter,
           limit: VECTOR_LIMIT,
         },
       },
@@ -135,11 +227,12 @@ export const retrieveRelevantContext = async (
         },
       },
       {
-        $match: userRole === "admin" 
-          ? { "metadata.category": categoryFilter }
-          : { "metadata.category": categoryFilter, "metadata.visibility": "public" }
+        $match:
+          userRole === "admin"
+            ? { "metadata.category": categoryFilter }
+            : { "metadata.category": categoryFilter, "metadata.visibility": "public" },
       },
-      { $limit: VECTOR_LIMIT }, // FIXED: Match text search limit to vector search limit for balanced RRF
+      { $limit: VECTOR_LIMIT },
       {
         $project: {
           _id: 1,
@@ -157,36 +250,19 @@ export const retrieveRelevantContext = async (
     return [];
   }
 
-  const topCandidatesForRerank = fusedCandidates.slice(0, 10);
+  let rankedCandidates = fusedCandidates.slice(0, 10);
 
-  // 3. Cross-Encoder Re-ranking
-  try {
-    const { tokenizer, model } = await getReranker();
-    const queries = new Array(topCandidatesForRerank.length).fill(queryText);
-    const passages = topCandidatesForRerank.map((doc) => doc.content);
-
-    const inputs = tokenizer(queries, {
-      text_pair: passages,
-      padding: true,
-      truncation: true,
-      max_length: 512,
-    });
-
-    const outputs = await model(inputs);
-    const logits = outputs.logits.data;
-    const numLabels = outputs.logits.dims[1] ?? 1;
-    topCandidatesForRerank.forEach((doc, idx) => {
-      const score = numLabels === 1 ? logits[idx] : logits[idx * numLabels + 1];
-      doc.relevanceScore = Number(score);
-    });
-
-    topCandidatesForRerank.sort((a, b) => b.relevanceScore - a.relevanceScore);
-  } catch (rerankError) {
-    console.warn("Re-ranking fallback to RRF order due to error:", rerankError.message);
+  // 3. Re-rank only when there are at least 2 candidates to reorder
+  if (rankedCandidates.length > 1) {
+    try {
+      rankedCandidates = await rerankWithOpenRouter(queryText, rankedCandidates);
+    } catch (rerankError) {
+      console.warn("Re-ranking fallback to RRF order due to error:", rerankError.message);
+    }
   }
 
   // 4. Return top formatted results
-  return topCandidatesForRerank.slice(0, FINAL_RESULT_LIMIT).map((item) => ({
+  return rankedCandidates.slice(0, FINAL_RESULT_LIMIT).map((item) => ({
     content: item.content,
     source: item.metadata?.source ?? null,
     category: item.metadata?.category ?? null,

@@ -8,8 +8,8 @@ const OPENROUTER_CHAT_URL = "https://openrouter.ai/api/v1/chat/completions";
 
 const OPENROUTER_EMBEDDING_MODEL =
   process.env.OPENROUTER_EMBEDDING_MODEL || "nvidia/nemotron-3.5-embed-8b:free";
-const OPENROUTER_EMBEDDING_DIMENSIONS = 4096;
-const EMBEDDING_TIMEOUT_MS = 8000;
+export const OPENROUTER_EMBEDDING_DIMENSIONS = 4096;
+const EMBEDDING_TIMEOUT_MS = 15000;
 
 const OPENROUTER_RERANKER_MODEL =
   process.env.OPENROUTER_RERANKER_MODEL || "nvidia/nemotron-3.5-rerank-8b:free";
@@ -42,44 +42,215 @@ const getOpenRouterHeaders = () => {
 };
 
 /**
- * OpenRouter embedding via nvidia/nemotron-3.5-embed-8b:free (4096-dim)
+ * Single-query OpenRouter embedding (4096-dim) for runtime retrieval
  */
 export const generateOpenRouterEmbedding = async (text) => {
   if (typeof text !== "string" || !text.trim()) {
     throw new Error("Embedding input must be a non-empty string.");
   }
 
-  const response = await fetch(OPENROUTER_EMBEDDINGS_URL, {
-    method: "POST",
-    headers: getOpenRouterHeaders(),
-    body: JSON.stringify({
-      model: OPENROUTER_EMBEDDING_MODEL,
-      input: text,
-    }),
-    signal: AbortSignal.timeout(EMBEDDING_TIMEOUT_MS),
-  });
-
-  if (!response.ok) {
-    const errorBody = await response.text().catch(() => "");
-    throw new Error(`OpenRouter embedding failed (${response.status}): ${errorBody}`);
-  }
-
-  const payload = await response.json();
-  const embedding = payload?.data?.[0]?.embedding;
-
-  if (!Array.isArray(embedding) || embedding.length !== OPENROUTER_EMBEDDING_DIMENSIONS) {
-    throw new Error(
-      `Expected ${OPENROUTER_EMBEDDING_DIMENSIONS} OpenRouter embedding dimensions, ` +
-      `but received ${Array.isArray(embedding) ? embedding.length : "invalid payload"}.`
-    );
-  }
-
+  const [embedding] = await generateOpenRouterEmbeddingsBatch([text]);
   return embedding;
 };
 
 /**
- * Backwards-compatible embedding helpers for ingestion scripts
+ * Batched OpenRouter embeddings: embeds up to `batchSize` chunks in 1 HTTP request
  */
+export const generateOpenRouterEmbeddingsBatch = async (
+  texts,
+  { batchSize = 25, delayBetweenBatchesMs = 3500 } = {}
+) => {
+  if (!Array.isArray(texts) || texts.length === 0) {
+    throw new Error("Embedding batch input must be a non-empty array of strings.");
+  }
+
+  const allEmbeddings = [];
+
+  for (let start = 0; start < texts.length; start += batchSize) {
+    if (start > 0) {
+      await new Promise((resolve) => setTimeout(resolve, delayBetweenBatchesMs));
+    }
+
+    const batch = texts.slice(start, start + batchSize);
+    const response = await fetch(OPENROUTER_EMBEDDINGS_URL, {
+      method: "POST",
+      headers: getOpenRouterHeaders(),
+      body: JSON.stringify({
+        model: OPENROUTER_EMBEDDING_MODEL,
+        input: batch,
+      }),
+      signal: AbortSignal.timeout(EMBEDDING_TIMEOUT_MS),
+    });
+
+    if (!response.ok) {
+      const errorBody = await response.text().catch(() => "");
+      throw new Error(`OpenRouter embedding failed (${response.status}): ${errorBody}`);
+    }
+
+    const payload = await response.json();
+    const items = Array.isArray(payload?.data)
+      ? [...payload.data].sort((a, b) => a.index - b.index)
+      : [];
+
+    if (items.length !== batch.length) {
+      throw new Error(
+        `Expected ${batch.length} embeddings from OpenRouter batch, got ${items.length}.`
+      );
+    }
+
+    for (const item of items) {
+      const vec = item?.embedding;
+      if (!Array.isArray(vec) || vec.length !== OPENROUTER_EMBEDDING_DIMENSIONS) {
+        throw new Error(
+          `Expected ${OPENROUTER_EMBEDDING_DIMENSIONS} OpenRouter embedding dimensions, ` +
+          `but received ${Array.isArray(vec) ? vec.length : "invalid payload"}.`
+        );
+      }
+      allEmbeddings.push(vec);
+    }
+  }
+
+  return allEmbeddings;
+};
+
+/**
+ * Paragraph/sentence chunker that isolates [SECRET] blocks so private text never bleeds into public chunks
+ */
+export const chunkTextForRag = (
+  text,
+  { maxChunkSize = 1000, overlap = 150 } = {}
+) => {
+  const paragraphs = text
+    .replace(/\r\n/g, "\n")
+    .split(/\n\s*\n+/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+
+  const units = [];
+  for (const para of paragraphs) {
+    if (para.length <= maxChunkSize) {
+      units.push(para);
+      continue;
+    }
+    const sentences = para.split(/(?<=[.!?])\s+/);
+    for (const sentence of sentences) {
+      if (sentence.length <= maxChunkSize) {
+        units.push(sentence);
+      } else {
+        for (let i = 0; i < sentence.length; i += maxChunkSize) {
+          units.push(sentence.slice(i, i + maxChunkSize).trim());
+        }
+      }
+    }
+  }
+
+  const chunks = [];
+  let current = "";
+  let currentIsSecret = false;
+
+  const flush = () => {
+    if (current.trim()) {
+      chunks.push(current.trim());
+    }
+    current = "";
+    currentIsSecret = false;
+  };
+
+  for (const unit of units) {
+    const unitIsSecret = unit.includes("[SECRET]");
+
+    // Never mix public and [SECRET] units in the same chunk
+    if (current && unitIsSecret !== currentIsSecret) {
+      flush();
+    }
+
+    if (!current) {
+      current = unit;
+      currentIsSecret = unitIsSecret;
+      continue;
+    }
+
+    if (current.length + 2 + unit.length <= maxChunkSize) {
+      current += `\n\n${unit}`;
+    } else {
+      const prevChunk = current;
+      flush();
+
+      // Add clean word-boundary overlap only within the same visibility tier
+      if (!unitIsSecret && overlap > 0 && prevChunk.length > overlap) {
+        const tail = prevChunk.slice(-overlap).replace(/^\S*\s+/, "");
+        if (tail && tail.length + 2 + unit.length <= maxChunkSize) {
+          current = `${tail}\n\n${unit}`;
+          currentIsSecret = unitIsSecret;
+          continue;
+        }
+      }
+
+      current = unit;
+      currentIsSecret = unitIsSecret;
+    }
+  }
+
+  flush();
+  return chunks;
+};
+
+/**
+ * Serialized rate-limited wrapper (aborts immediately if daily free quota is exhausted)
+ */
+export const createRateLimitedEmbedder = ({
+  minIntervalMs = 3300,
+  maxRetries = 3,
+} = {}) => {
+  let queue = Promise.resolve();
+  let lastRequestTime = 0;
+
+  const executeWithBackoff = async (text) => {
+    for (let attempt = 1; attempt <= maxRetries; attempt++) {
+      const elapsed = Date.now() - lastRequestTime;
+      if (elapsed < minIntervalMs) {
+        await new Promise((resolve) => setTimeout(resolve, minIntervalMs - elapsed));
+      }
+
+      lastRequestTime = Date.now();
+
+      try {
+        return await generateOpenRouterEmbedding(text);
+      } catch (error) {
+        if (error.message.includes("free-models-per-day")) {
+          throw error;
+        }
+
+        const isPerMinLimit =
+          error.message.includes("(429)") ||
+          error.message.toLowerCase().includes("rate limit");
+
+        if (!isPerMinLimit || attempt === maxRetries) {
+          throw error;
+        }
+
+        const resetMatch = error.message.match(/"X-RateLimit-Reset"\s*:\s*"(\d+)"/);
+        const resetTimestamp = resetMatch ? Number(resetMatch[1]) : 0;
+        const waitMs =
+          resetTimestamp > Date.now()
+            ? Math.min(resetTimestamp - Date.now() + 1500, 65000)
+            : 15000 * attempt;
+
+        console.warn(
+          `[OpenRouter 429] Per-minute limit hit. Waiting ${Math.ceil(waitMs / 1000)}s (retry ${attempt}/${maxRetries})...`
+        );
+        await new Promise((resolve) => setTimeout(resolve, waitMs));
+      }
+    }
+  };
+
+  return (text) => {
+    const task = queue.then(() => executeWithBackoff(text));
+    queue = task.catch(() => { });
+    return task;
+  };
+};
+
 export const generateEmbeddingWithMeta = async (text) => {
   return {
     embedding: await generateOpenRouterEmbedding(text),
@@ -134,7 +305,6 @@ const rerankWithOpenRouter = async (queryText, candidates) => {
     throw new Error("OpenRouter reranker returned an empty response.");
   }
 
-  // Strip accidental markdown code fences if the model wraps JSON
   const cleanedJson = rawContent
     .replace(/^```(?:json)?\s*/i, "")
     .replace(/\s*```$/i, "")
@@ -195,7 +365,6 @@ export const retrieveRelevantContext = async (
     vectorSecurityFilter["metadata.visibility"] = { $eq: "public" };
   }
 
-  // 1. Run Vector Search and Text Search in parallel
   const [vectorResults, textResults] = await Promise.all([
     Knowledge.aggregate([
       {
@@ -243,7 +412,6 @@ export const retrieveRelevantContext = async (
     ]),
   ]);
 
-  // 2. Combine rankings using RRF utility
   const fusedCandidates = reciprocalRankFusion(vectorResults, textResults);
 
   if (fusedCandidates.length === 0) {
@@ -252,7 +420,6 @@ export const retrieveRelevantContext = async (
 
   let rankedCandidates = fusedCandidates.slice(0, 10);
 
-  // 3. Re-rank only when there are at least 2 candidates to reorder
   if (rankedCandidates.length > 1) {
     try {
       rankedCandidates = await rerankWithOpenRouter(queryText, rankedCandidates);
@@ -261,7 +428,6 @@ export const retrieveRelevantContext = async (
     }
   }
 
-  // 4. Return top formatted results
   return rankedCandidates.slice(0, FINAL_RESULT_LIMIT).map((item) => ({
     content: item.content,
     source: item.metadata?.source ?? null,
